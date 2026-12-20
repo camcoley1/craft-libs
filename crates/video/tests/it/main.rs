@@ -33,6 +33,10 @@ mod vp8;
 mod av1_decode;
 
 #[cfg(feature = "h264-decode")]
+#[path = "conformance_suite.rs"]
+mod conformance_suite;
+
+#[cfg(feature = "h264-decode")]
 #[path = "h264_decode/main.rs"]
 mod h264_decode;
 
