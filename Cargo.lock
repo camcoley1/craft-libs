@@ -5104,6 +5104,7 @@ dependencies = [
  "craft-media",
  "craft-media-testkit",
  "craft-snappy",
+ "md-5 0.10.6",
  "miniz_oxide 0.8.9",
  "rav1e",
  "rayon",
