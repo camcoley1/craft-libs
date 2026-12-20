@@ -888,12 +888,14 @@ fn chroma_qp_offset_list_is_bounded() {
 // same offsets per slice (slice_cb_qp_offset / slice_cr_qp_offset, which, like CuQpOffsetCb / Cr,
 // the deblocking filter ignores), and differently from one without them.
 
-/// One CU: transquant bypass, chroma cbfs (both or none), the cu_chroma_qp_offset_flag it codes
-/// when the syntax is read in it, and the sign of its chroma coefficients.
+/// One CU: transquant bypass, chroma cbfs (both or none), the cu_chroma_qp_offset_flag and the
+/// CuQpDeltaVal (-4..=4) it codes when that syntax is read in it, and the sign of its chroma
+/// coefficients.
 struct CqpCu {
     bypass: bool,
     cbf_c: bool,
     flag: bool,
+    qp_delta: i32,
     sign: u32,
 }
 
@@ -906,9 +908,10 @@ struct CqpSlice {
     cu_enabled: Option<bool>,
 }
 
-/// PPS: transquant bypass and slice chroma QP offsets enabled, PPS chroma offsets (2, -3), and
-/// a one-entry CU chroma QP offset list (depth, entry) when given.
-fn pps_cqp(list: Option<(u32, (i32, i32))>) -> Vec<u8> {
+/// PPS: transquant bypass and slice chroma QP offsets enabled, PPS chroma offsets (2, -3), luma QP
+/// deltas with diff_cu_qp_delta_depth `qp_delta_depth` when given, and a one-entry CU chroma QP
+/// offset list (depth, entry) when given.
+fn pps_cqp(list: Option<(u32, (i32, i32))>, qp_delta_depth: Option<u32>) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_ue(0);
     w.write_ue(0);
@@ -922,7 +925,10 @@ fn pps_cqp(list: Option<(u32, (i32, i32))>) -> Vec<u8> {
     w.write_se(0); // init_qp 26
     w.write_bits(0, 1);
     w.write_bits(0, 1); // transform skip
-    w.write_bits(0, 1); // cu_qp_delta
+    w.write_bit(qp_delta_depth.is_some()); // cu_qp_delta_enabled_flag
+    if let Some(d) = qp_delta_depth {
+        w.write_ue(d);
+    }
     w.write_se(2); // pps_cb_qp_offset
     w.write_se(-3); // pps_cr_qp_offset
     w.write_bits(1, 1); // pps_slice_chroma_qp_offsets_present_flag
@@ -954,13 +960,14 @@ fn pps_cqp(list: Option<(u32, (i32, i32))>) -> Vec<u8> {
 }
 
 /// An IDR picture of `slices` whose CUs are given by `cu(ctb, index in the CTB)`; chroma
-/// quantization groups are CTBs (`depth` 0) or CUs (1). Returns the whole stream.
-fn cqp_stream(list: Option<(u32, (i32, i32))>, slices: &[CqpSlice], cu: &dyn Fn(usize, usize) -> CqpCu) -> Vec<u8> {
+/// quantization groups are CTBs (list depth 0) or CUs (1), and so are luma quantization groups
+/// (`qp_delta_depth`; None: no QP deltas). Returns the whole stream.
+fn cqp_stream(list: Option<(u32, (i32, i32))>, qp_delta_depth: Option<u32>, slices: &[CqpSlice], cu: &dyn Fn(usize, usize) -> CqpCu) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(vps());
     // (a PPS range extension belongs to a range-extensions profile; ffmpeg reads it only there)
     out.extend(sps_profile(false, true));
-    out.extend(pps_cqp(list));
+    out.extend(pps_cqp(list, qp_delta_depth));
     let depth = list.map_or(0, |(d, _)| d);
     for sl in slices {
         let mut e = Enc::new(BitWriter::new(), 26, 0);
@@ -970,9 +977,13 @@ fn cqp_stream(list: Option<(u32, (i32, i32))>, slices: &[CqpSlice], cu: &dyn Fn(
             let inc = (rx > 0 && rs > sl.start) as usize + (ry > 0 && rs >= sl.start + WC) as usize;
             e.decision(SPLIT_CU + inc, 1);
             let mut coded = false; // IsCuChromaQpOffsetCoded
+            let mut qp_coded = false; // IsCuQpDeltaCoded
             for k in 0..4 {
                 if depth >= 1 {
                     coded = false;
+                }
+                if qp_delta_depth.is_some_and(|d| d >= 1) {
+                    qp_coded = false;
                 }
                 let c = cu(rs, k);
                 e.decision(CU_TRANSQUANT_BYPASS, c.bypass as u32);
@@ -986,6 +997,18 @@ fn cqp_stream(list: Option<(u32, (i32, i32))>, slices: &[CqpSlice], cu: &dyn Fn(
                 e.decision(CBF_LUMA + 1, 0);
                 if !c.cbf_c {
                     continue;
+                }
+                if qp_delta_depth.is_some() && !qp_coded {
+                    // cu_qp_delta_abs: prefix TU (cMax 5, ctxInc 0, 1, 1, 1, 1), then the sign
+                    let a = c.qp_delta.unsigned_abs() as usize;
+                    assert!(a < 5, "no suffix written");
+                    for i in 0..=a {
+                        e.decision(CU_QP_DELTA_ABS + (i > 0) as usize, (i < a) as u32);
+                    }
+                    if a > 0 {
+                        e.bypass((c.qp_delta < 0) as u32);
+                    }
+                    qp_coded = true;
                 }
                 if sl.cu_enabled == Some(true) && !c.bypass && !coded {
                     e.decision(CU_CHROMA_QP_OFFSET_FLAG, c.flag as u32);
@@ -1056,7 +1079,7 @@ fn cu_chroma_qp_offsets_hold_for_the_quantization_group() {
     let own = |r: usize| if r % 4 == 1 { (-4, 3) } else { (0, 0) };
     // CU 0 has no chroma residual; one of CUs 1 and 2 is transquant-bypassed, so the group's
     // syntax sits in CU 1 or CU 2
-    let cu = |r: usize, k: usize| CqpCu { bypass: k == 1 + r % 2, cbf_c: k != 0, flag: mode(r) == 2, sign: ((r + k) % 2) as u32 };
+    let cu = |r: usize, k: usize| CqpCu { bypass: k == 1 + r % 2, cbf_c: k != 0, flag: mode(r) == 2, qp_delta: 0, sign: ((r + k) % 2) as u32 };
     let slices = |list: bool, add_cu: bool| -> Vec<CqpSlice> {
         (0..WC * HC)
             .map(|r| {
@@ -1065,9 +1088,9 @@ fn cu_chroma_qp_offsets_hold_for_the_quantization_group() {
             })
             .collect()
     };
-    let per_cu = decode_cqp("cqp_groups", &cqp_stream(Some((0, entry)), &slices(true, false), &cu));
-    let per_slice = decode_cqp("cqp_groups_slice", &cqp_stream(None, &slices(false, true), &cu));
-    let none = decode_cqp("cqp_groups_none", &cqp_stream(None, &slices(false, false), &cu));
+    let per_cu = decode_cqp("cqp_groups", &cqp_stream(Some((0, entry)), None, &slices(true, false), &cu));
+    let per_slice = decode_cqp("cqp_groups_slice", &cqp_stream(None, None, &slices(false, true), &cu));
+    let none = decode_cqp("cqp_groups_none", &cqp_stream(None, None, &slices(false, false), &cu));
     assert!(same_picture(&per_cu, &per_slice), "CU chroma QP offsets differ from the same offsets per slice");
     assert!(!same_picture(&per_cu, &none), "the offsets change the picture");
 }
@@ -1081,14 +1104,63 @@ fn cu_chroma_qp_offsets_are_read_again_in_each_quantization_group() {
         bypass: k == 3 && r.is_multiple_of(2),
         cbf_c: !(k == 0 && r.is_multiple_of(3)),
         flag: true,
+        qp_delta: 0,
         sign: ((r * 3 + k) % 2) as u32,
     };
     let one = |slice_c, cu_enabled| [CqpSlice { start: 0, len: WC * HC, slice_c, cu_enabled }];
-    let per_cu = decode_cqp("cqp_cu_groups", &cqp_stream(Some((1, entry)), &one((0, 0), Some(true)), &cu));
-    let per_slice = decode_cqp("cqp_cu_groups_slice", &cqp_stream(None, &one(entry, None), &cu));
-    let none = decode_cqp("cqp_cu_groups_none", &cqp_stream(None, &one((0, 0), None), &cu));
+    let per_cu = decode_cqp("cqp_cu_groups", &cqp_stream(Some((1, entry)), None, &one((0, 0), Some(true)), &cu));
+    let per_slice = decode_cqp("cqp_cu_groups_slice", &cqp_stream(None, None, &one(entry, None), &cu));
+    let none = decode_cqp("cqp_cu_groups_none", &cqp_stream(None, None, &one((0, 0), None), &cu));
     assert!(same_picture(&per_cu, &per_slice), "CU chroma QP offsets differ from the same offsets per slice");
     assert!(!same_picture(&per_cu, &none), "the offsets change the picture");
+}
+
+/// One slice whose chroma quantization groups (CTBs, then CUs) switch the offset on and off: a
+/// group coding cu_chroma_qp_offset_flag 0 after one coding 1 must drop the offset, and groups
+/// without chroma residual (or only transquant-bypassed residual) code nothing in between. Checked
+/// against ffmpeg.
+#[test]
+fn cu_chroma_qp_offset_flag_alternates_within_a_slice() {
+    let entry = (12, -9);
+    // group g codes flag 1, 1, 0, 0, 1, 1, ... and has no chroma residual when g % 5 == 3 (so an
+    // "on" group without residual comes right before an "off" one, e.g. groups 13 and 14)
+    let flag = |g: usize| (g / 2).is_multiple_of(2);
+    let one = [CqpSlice { start: 0, len: WC * HC, slice_c: (0, 0), cu_enabled: Some(true) }];
+    for depth in [0, 1] {
+        let group = move |r: usize, k: usize| if depth == 0 { r } else { r * 4 + k };
+        let cu = |r: usize, k: usize| {
+            let g = group(r, k);
+            CqpCu { bypass: g % 7 == 4 && k == 0, cbf_c: g % 5 != 3, flag: flag(g), qp_delta: 0, sign: ((r + k) % 2) as u32 }
+        };
+        let name = format!("cqp_alternate_{depth}");
+        let on_off = decode_cqp(&name, &cqp_stream(Some((depth, entry)), None, &one, &cu));
+        let off = |r: usize, k: usize| CqpCu { flag: false, ..cu(r, k) };
+        let never = decode_cqp(&format!("{name}_off"), &cqp_stream(Some((depth, entry)), None, &one, &off));
+        assert!(!same_picture(&on_off, &never), "{name}: the offsets change the picture");
+    }
+}
+
+/// Luma QP deltas together with CU chroma QP offsets, with luma and chroma quantization groups of
+/// different sizes (CTB / CU and CU / CTB): the chroma QPs follow both the delta and the offset,
+/// whichever is coded last. Checked against ffmpeg.
+#[test]
+fn cu_chroma_qp_offsets_with_luma_qp_deltas() {
+    let entry = (-8, 11);
+    let one = [CqpSlice { start: 0, len: WC * HC, slice_c: (0, 0), cu_enabled: Some(true) }];
+    for (qp_depth, chroma_depth) in [(0, 1), (1, 0), (1, 1)] {
+        let cu = |r: usize, k: usize| CqpCu {
+            bypass: (r + k) % 9 == 5,
+            cbf_c: (r * 4 + k) % 6 != 2,
+            flag: (r + 2 * k) % 3 != 1,
+            qp_delta: ((r * 7 + k * 3) % 9) as i32 - 4,
+            sign: ((r + k) % 2) as u32,
+        };
+        let name = format!("cqp_qp_delta_{qp_depth}_{chroma_depth}");
+        let both = decode_cqp(&name, &cqp_stream(Some((chroma_depth, entry)), Some(qp_depth), &one, &cu));
+        let flat = |r: usize, k: usize| CqpCu { qp_delta: 0, ..cu(r, k) };
+        let no_delta = decode_cqp(&format!("{name}_flat"), &cqp_stream(Some((chroma_depth, entry)), Some(qp_depth), &one, &flat));
+        assert!(!same_picture(&both, &no_delta), "{name}: the QP deltas change the picture");
+    }
 }
 
 /// cu_chroma_qp_offset_idx (lists of several entries) has no reference stream to check it against:
@@ -1105,9 +1177,9 @@ fn chroma_qp_offset_lists_of_several_entries_are_unsupported() {
 /// minimum coding block (here 16x16 CTBs, 8x8 minimum: depth 1 at most).
 #[test]
 fn chroma_qp_offset_depth_is_checked_against_the_sps() {
-    let cu = |_: usize, _: usize| CqpCu { bypass: false, cbf_c: true, flag: true, sign: 0 };
+    let cu = |_: usize, _: usize| CqpCu { bypass: false, cbf_c: true, flag: true, qp_delta: 0, sign: 0 };
     let slices = [CqpSlice { start: 0, len: WC * HC, slice_c: (0, 0), cu_enabled: Some(true) }];
-    let stream = cqp_stream(Some((2, (1, 1))), &slices, &cu);
+    let stream = cqp_stream(Some((2, (1, 1))), None, &slices, &cu);
     let mut dec = Decoder::with_threads(1);
     let err = match dec.decode(&stream, 0) {
         Err(e) => Some(e),

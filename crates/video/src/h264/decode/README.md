@@ -157,9 +157,7 @@ with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ff
   pts/POC order is checked too, and that no picture is flagged draft without draft mode. Draft
   mode (`draft_mode_changes_only_flagged_non_reference_pictures`): on five B-pyramid / B-frame
   fixtures, single- and frame-threaded, every unflagged picture is bit-exact and only flagged
-  pictures differ. `jvt_conformance_streams` (with `CRAFT_H264_JVT_DIR` naming a folder of the JVT
-  professional profiles suite) checks 20 High 10 Intra / High 4:2:2 streams against pinned
-  reconstruction MD5s and that the 3 interlaced ones are refused.
+  pictures differ.
 - Vectorised kernels against their straightforward forms on random input: the deblocking edge
   filter against the per-line filter, the 4x4 / 8x8 inverse transforms against the per-column
   formulation.

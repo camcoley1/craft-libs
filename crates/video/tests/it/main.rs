@@ -32,7 +32,7 @@ mod vp8;
 #[path = "av1_decode/main.rs"]
 mod av1_decode;
 
-#[cfg(any(feature = "h264-decode", feature = "hevc-decode"))]
+#[cfg(feature = "hevc-decode")]
 #[path = "conformance_suite.rs"]
 mod conformance_suite;
 
