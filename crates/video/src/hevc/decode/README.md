@@ -32,7 +32,7 @@ and fixture generators.
 | Multithreading inside a picture: WPP rows and tiles on several threads (entry points), in-loop filters next to the parsing thread for other pictures | done (4+ threads) |
 | Draft mode (non-reference pictures skip deblocking / SAO; reduced-resolution playback only) | done |
 | 4:2:2 (Main 4:2:2 10 / RExt profile): chroma geometry, Table 8-3 intra mode mapping, stacked chroma transform blocks with their second cbf flags, chroma QP = Min(qPi, 51), chroma motion vectors, deblocking / SAO geometry; 8–12-bit | implemented; bit-exact on the 8- and 10-bit libx265 fixtures and a Fujifilm X-S20 clip; 12-bit not yet validated |
-| CU chroma QP offset lists (PPS range extension: cu_chroma_qp_offset_flag / idx, CuQpOffsetCb / Cr per chroma quantization group) | implemented; bit-exact on the JCT-VC RExt Sony 4:2:2 streams (`rext_conformance_streams`) and synthetic streams against ffmpeg |
+| CU chroma QP offset lists of one entry (PPS range extension: cu_chroma_qp_offset_flag, CuQpOffsetCb / Cr per chroma quantization group) | implemented; bit-exact on the JCT-VC RExt Sony 4:2:2 streams (`rext_conformance_streams`) and synthetic streams against ffmpeg; lists of several entries (cu_chroma_qp_offset_idx) have no reference stream and are refused |
 | 4:4:4 / monochrome, other range-extension coding tools (RDPCM, transform skip extensions, cross-component prediction, extended precision, persistent Rice adaptation, bypass alignment, SAO offset scaling) | not yet (`Error::Unsupported`, naming the tool) |
 | SCC, multilayer (SHVC / MV-HEVC), 3D extensions | not supported (layers > 0 are ignored) |
 
@@ -260,7 +260,7 @@ context-coded bins are branch-free. Single-threaded 4K now splits into CABAC res
   transform skip rotation / context / above 4x4, cross-component prediction, extended precision,
   persistent Rice adaptation, bypass alignment, SAO offset scaling) are rejected with
   `Error::Unsupported`. 4:2:2 streams that use none of those tools (what cameras and libx265
-  write) decode, also with CU chroma QP offset lists.
+  write) decode, also with one-entry CU chroma QP offset lists (longer lists are refused).
 - 12-bit 4:2:2 is implemented but no fixture or ffmpeg comparison covers `yuv422p12le` yet.
 - Pictures with both tiles and WPP are not split over threads (decoded serially, with the
   filters inline on the job thread); without WPP or tiles the parsing of a picture stays serial
