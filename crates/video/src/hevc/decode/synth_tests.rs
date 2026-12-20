@@ -189,13 +189,19 @@ pub(crate) fn sps(pcm_loop_filter_disabled: bool) -> Vec<u8> {
 
 /// [`sps`] with the Main or (`rext`) the Format Range Extensions profile.
 fn sps_profile(pcm_loop_filter_disabled: bool, rext: bool) -> Vec<u8> {
+    sps_format(pcm_loop_filter_disabled, rext, 1, 0)
+}
+
+/// [`sps_profile`] with chroma_format_idc `chroma` (1 or 2) and max_transform_hierarchy_depth_intra
+/// `intra_depth`.
+fn sps_format(pcm_loop_filter_disabled: bool, rext: bool, chroma: u32, intra_depth: u32) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_bits(0, 4);
     w.write_bits(0, 3);
     w.write_bits(1, 1);
     ptl(&mut w, rext);
     w.write_ue(0); // sps id
-    w.write_ue(1); // 4:2:0
+    w.write_ue(chroma); // chroma_format_idc
     w.write_ue(W as u32);
     w.write_ue(H as u32);
     w.write_bits(0, 1); // conformance window
@@ -210,8 +216,8 @@ fn sps_profile(pcm_loop_filter_disabled: bool, rext: bool) -> Vec<u8> {
     w.write_ue(1); // CTB 16
     w.write_ue(0); // min TB 4
     w.write_ue(2); // max TB 16
-    w.write_ue(0);
-    w.write_ue(0);
+    w.write_ue(0); // max_transform_hierarchy_depth_inter
+    w.write_ue(intra_depth);
     w.write_bits(0, 1); // scaling lists
     w.write_bits(0, 1); // amp
     w.write_bits(0, 1); // sao
@@ -609,13 +615,14 @@ fn check_ffmpeg(name: &str, stream: &[u8], pics: &[crate::hevc::decode::Picture]
     let st = std::process::Command::new(ff)
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&src)
-        .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p"])
+        .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt"])
+        .arg(if pics.first().is_some_and(|p| p.chroma == crate::hevc::decode::ChromaFormat::C422) { "yuv422p" } else { "yuv420p" })
         .arg(&yuv)
         .status()
         .unwrap();
     assert!(st.success(), "ffmpeg failed on {name}");
     let r = std::fs::read(&yuv).unwrap();
-    let fs = W * H * 3 / 2;
+    let fs = pics.first().map_or(W * H * 3 / 2, |p| as_u8(&p.y).len() + as_u8(&p.u).len() + as_u8(&p.v).len());
     assert_eq!(r.len(), fs * pics.len(), "{name}: ffmpeg decoded {} frames", r.len() / fs);
     for (i, p) in pics.iter().enumerate() {
         let f = &r[i * fs..(i + 1) * fs];
@@ -891,12 +898,28 @@ fn chroma_qp_offset_list_is_bounded() {
 /// One CU: transquant bypass, chroma cbfs (both or none), the cu_chroma_qp_offset_flag and the
 /// CuQpDeltaVal (-4..=4) it codes when that syntax is read in it, and the sign of its chroma
 /// coefficients.
+#[derive(Default)]
 struct CqpCu {
     bypass: bool,
     cbf_c: bool,
     flag: bool,
     qp_delta: i32,
     sign: u32,
+    /// Transform tree split into four 4x4 luma blocks (needs [`CqpFormat::split_tu`]); the chroma
+    /// blocks then belong to the fourth, and the offset syntax sits in the first with a cbf.
+    split: bool,
+    /// Luma residual in transform block i (bit i) of a split tree.
+    luma: u8,
+    /// 4:2:2: chroma residual in the lower chroma block only.
+    lower_only: bool,
+}
+
+/// Picture format of a [`cqp_stream_fmt`] stream: 4:2:2 instead of 4:2:0, and transform trees
+/// that may split (max_transform_hierarchy_depth_intra 1).
+#[derive(Clone, Copy, Default)]
+struct CqpFormat {
+    c422: bool,
+    split_tu: bool,
 }
 
 /// One slice: CTBs `start..start + len` (raster), its slice chroma QP offsets and its
@@ -963,10 +986,21 @@ fn pps_cqp(list: Option<(u32, (i32, i32))>, qp_delta_depth: Option<u32>) -> Vec<
 /// quantization groups are CTBs (list depth 0) or CUs (1), and so are luma quantization groups
 /// (`qp_delta_depth`; None: no QP deltas). Returns the whole stream.
 fn cqp_stream(list: Option<(u32, (i32, i32))>, qp_delta_depth: Option<u32>, slices: &[CqpSlice], cu: &dyn Fn(usize, usize) -> CqpCu) -> Vec<u8> {
+    cqp_stream_fmt(CqpFormat::default(), list, qp_delta_depth, slices, cu)
+}
+
+/// [`cqp_stream`] in picture format `fmt`.
+fn cqp_stream_fmt(
+    fmt: CqpFormat,
+    list: Option<(u32, (i32, i32))>,
+    qp_delta_depth: Option<u32>,
+    slices: &[CqpSlice],
+    cu: &dyn Fn(usize, usize) -> CqpCu,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(vps());
     // (a PPS range extension belongs to a range-extensions profile; ffmpeg reads it only there)
-    out.extend(sps_profile(false, true));
+    out.extend(sps_format(false, true, if fmt.c422 { 2 } else { 1 }, fmt.split_tu as u32));
     out.extend(pps_cqp(list, qp_delta_depth));
     let depth = list.map_or(0, |(d, _)| d);
     for sl in slices {
@@ -992,34 +1026,61 @@ fn cqp_stream(list: Option<(u32, (i32, i32))>, qp_delta_depth: Option<u32>, slic
                 e.decision(PREV_INTRA_LUMA, 1);
                 e.bypass(0); // mpm_idx 0
                 e.decision(INTRA_CHROMA, 0); // DM
-                e.decision(CBF_CHROMA, c.cbf_c as u32); // cb
-                e.decision(CBF_CHROMA, c.cbf_c as u32); // cr
-                e.decision(CBF_LUMA + 1, 0);
-                if !c.cbf_c {
-                    continue;
+                // transform_tree(): split_transform_flag, the chroma cbfs (4:2:2: upper and lower
+                // block), then each transform unit
+                assert!(!c.split || fmt.split_tu, "split transform trees need CqpFormat::split_tu");
+                if fmt.split_tu {
+                    e.decision(SPLIT_TRANSFORM + 2, c.split as u32);
                 }
-                if qp_delta_depth.is_some() && !qp_coded {
-                    // cu_qp_delta_abs: prefix TU (cMax 5, ctxInc 0, 1, 1, 1, 1), then the sign
-                    let a = c.qp_delta.unsigned_abs() as usize;
-                    assert!(a < 5, "no suffix written");
-                    for i in 0..=a {
-                        e.decision(CU_QP_DELTA_ABS + (i > 0) as usize, (i < a) as u32);
-                    }
-                    if a > 0 {
-                        e.bypass((c.qp_delta < 0) as u32);
-                    }
-                    qp_coded = true;
-                }
-                if sl.cu_enabled == Some(true) && !c.bypass && !coded {
-                    e.decision(CU_CHROMA_QP_OFFSET_FLAG, c.flag as u32);
-                    coded = true;
-                }
-                // cb and cr: one coefficient of level 1 at DC
+                let cbf = [c.cbf_c && !(fmt.c422 && c.lower_only), c.cbf_c && fmt.c422];
                 for _ in 0..2 {
-                    e.decision(LAST_X_PREFIX + 15, 0);
-                    e.decision(LAST_Y_PREFIX + 15, 0);
-                    e.decision(GT1 + 16 + 1, 0);
-                    e.bypass(c.sign);
+                    e.decision(CBF_CHROMA, cbf[0] as u32);
+                    if fmt.c422 {
+                        e.decision(CBF_CHROMA, cbf[1] as u32);
+                    }
+                }
+                let any_c = cbf[0] || cbf[1];
+                let leaves = if c.split { 4 } else { 1 };
+                for b in 0..leaves {
+                    let luma = c.split && c.luma & (1 << b) != 0;
+                    e.decision(CBF_LUMA + !c.split as usize, luma as u32);
+                    // (in a split tree every 4x4 block carries the parent's chroma cbfs)
+                    if (luma || any_c) && qp_delta_depth.is_some() && !qp_coded {
+                        // cu_qp_delta_abs: prefix TU (cMax 5, ctxInc 0, 1, 1, 1, 1), then the sign
+                        let a = c.qp_delta.unsigned_abs() as usize;
+                        assert!(a < 5, "no suffix written");
+                        for i in 0..=a {
+                            e.decision(CU_QP_DELTA_ABS + (i > 0) as usize, (i < a) as u32);
+                        }
+                        if a > 0 {
+                            e.bypass((c.qp_delta < 0) as u32);
+                        }
+                        qp_coded = true;
+                    }
+                    if any_c && sl.cu_enabled == Some(true) && !c.bypass && !coded {
+                        e.decision(CU_CHROMA_QP_OFFSET_FLAG, c.flag as u32);
+                        coded = true;
+                    }
+                    if luma {
+                        // one luma coefficient of level 1 at DC
+                        e.decision(LAST_X_PREFIX, 0);
+                        e.decision(LAST_Y_PREFIX, 0);
+                        e.decision(GT1 + 1, 0);
+                        e.bypass(c.sign);
+                    }
+                    if b + 1 == leaves {
+                        // cb, then cr (4:2:2: upper, then lower block): one coefficient of level 1 at DC
+                        for _ in 0..2 {
+                            for &coded_block in &cbf[..1 + fmt.c422 as usize] {
+                                if coded_block {
+                                    e.decision(LAST_X_PREFIX + 15, 0);
+                                    e.decision(LAST_Y_PREFIX + 15, 0);
+                                    e.decision(GT1 + 16 + 1, 0);
+                                    e.bypass(c.sign);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             e.terminate((rs + 1 == sl.start + sl.len) as u32);
@@ -1079,7 +1140,14 @@ fn cu_chroma_qp_offsets_hold_for_the_quantization_group() {
     let own = |r: usize| if r % 4 == 1 { (-4, 3) } else { (0, 0) };
     // CU 0 has no chroma residual; one of CUs 1 and 2 is transquant-bypassed, so the group's
     // syntax sits in CU 1 or CU 2
-    let cu = |r: usize, k: usize| CqpCu { bypass: k == 1 + r % 2, cbf_c: k != 0, flag: mode(r) == 2, qp_delta: 0, sign: ((r + k) % 2) as u32 };
+    let cu = |r: usize, k: usize| CqpCu {
+        bypass: k == 1 + r % 2,
+        cbf_c: k != 0,
+        flag: mode(r) == 2,
+        qp_delta: 0,
+        sign: ((r + k) % 2) as u32,
+        ..Default::default()
+    };
     let slices = |list: bool, add_cu: bool| -> Vec<CqpSlice> {
         (0..WC * HC)
             .map(|r| {
@@ -1106,6 +1174,7 @@ fn cu_chroma_qp_offsets_are_read_again_in_each_quantization_group() {
         flag: true,
         qp_delta: 0,
         sign: ((r * 3 + k) % 2) as u32,
+        ..Default::default()
     };
     let one = |slice_c, cu_enabled| [CqpSlice { start: 0, len: WC * HC, slice_c, cu_enabled }];
     let per_cu = decode_cqp("cqp_cu_groups", &cqp_stream(Some((1, entry)), None, &one((0, 0), Some(true)), &cu));
@@ -1130,7 +1199,7 @@ fn cu_chroma_qp_offset_flag_alternates_within_a_slice() {
         let group = move |r: usize, k: usize| if depth == 0 { r } else { r * 4 + k };
         let cu = |r: usize, k: usize| {
             let g = group(r, k);
-            CqpCu { bypass: g % 7 == 4 && k == 0, cbf_c: g % 5 != 3, flag: flag(g), qp_delta: 0, sign: ((r + k) % 2) as u32 }
+            CqpCu { bypass: g % 7 == 4 && k == 0, cbf_c: g % 5 != 3, flag: flag(g), qp_delta: 0, sign: ((r + k) % 2) as u32, ..Default::default() }
         };
         let name = format!("cqp_alternate_{depth}");
         let on_off = decode_cqp(&name, &cqp_stream(Some((depth, entry)), None, &one, &cu));
@@ -1154,12 +1223,40 @@ fn cu_chroma_qp_offsets_with_luma_qp_deltas() {
             flag: (r + 2 * k) % 3 != 1,
             qp_delta: ((r * 7 + k * 3) % 9) as i32 - 4,
             sign: ((r + k) % 2) as u32,
+            ..Default::default()
         };
         let name = format!("cqp_qp_delta_{qp_depth}_{chroma_depth}");
         let both = decode_cqp(&name, &cqp_stream(Some((chroma_depth, entry)), Some(qp_depth), &one, &cu));
         let flat = |r: usize, k: usize| CqpCu { qp_delta: 0, ..cu(r, k) };
         let no_delta = decode_cqp(&format!("{name}_flat"), &cqp_stream(Some((chroma_depth, entry)), Some(qp_depth), &one, &flat));
         assert!(!same_picture(&both, &no_delta), "{name}: the QP deltas change the picture");
+    }
+}
+
+/// Split transform trees (four 4x4 luma blocks): the offset (and QP delta) syntax is read in the
+/// first 4x4 block, which carries its parent's chroma cbfs, before the chroma blocks of the fourth;
+/// in 4:2:0 and 4:2:2, where some CUs code only the lower chroma block. Checked against ffmpeg.
+#[test]
+fn cu_chroma_qp_offsets_in_split_transform_trees() {
+    let entry = (10, -6);
+    let one = [CqpSlice { start: 0, len: WC * HC, slice_c: (0, 0), cu_enabled: Some(true) }];
+    for c422 in [false, true] {
+        let fmt = CqpFormat { c422, split_tu: true };
+        let cu = |r: usize, k: usize| CqpCu {
+            bypass: (r + k) % 7 == 3,
+            cbf_c: (r * 4 + k) % 5 != 2,
+            flag: (r + k) % 3 != 1,
+            qp_delta: ((r * 5 + k) % 7) as i32 - 3,
+            sign: ((r + 2 * k) % 2) as u32,
+            split: !(r + k).is_multiple_of(4),
+            luma: ((r * 3 + k * 5) % 16) as u8,
+            lower_only: (r + k) % 2 == 1,
+        };
+        let name = format!("cqp_split_{}", if c422 { 422 } else { 420 });
+        let on = decode_cqp(&name, &cqp_stream_fmt(fmt, Some((0, entry)), Some(1), &one, &cu));
+        let off = |r: usize, k: usize| CqpCu { flag: false, ..cu(r, k) };
+        let never = decode_cqp(&format!("{name}_off"), &cqp_stream_fmt(fmt, Some((0, entry)), Some(1), &one, &off));
+        assert!(!same_picture(&on, &never), "{name}: the offsets change the picture");
     }
 }
 
@@ -1177,7 +1274,7 @@ fn chroma_qp_offset_lists_of_several_entries_are_unsupported() {
 /// minimum coding block (here 16x16 CTBs, 8x8 minimum: depth 1 at most).
 #[test]
 fn chroma_qp_offset_depth_is_checked_against_the_sps() {
-    let cu = |_: usize, _: usize| CqpCu { bypass: false, cbf_c: true, flag: true, qp_delta: 0, sign: 0 };
+    let cu = |_: usize, _: usize| CqpCu { bypass: false, cbf_c: true, flag: true, qp_delta: 0, sign: 0, ..Default::default() };
     let slices = [CqpSlice { start: 0, len: WC * HC, slice_c: (0, 0), cu_enabled: Some(true) }];
     let stream = cqp_stream(Some((2, (1, 1))), None, &slices, &cu);
     let mut dec = Decoder::with_threads(1);
