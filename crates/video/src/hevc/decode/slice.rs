@@ -126,6 +126,9 @@ pub struct SliceHeader {
     pub qp_delta: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
+    /// cu_chroma_qp_offset_enabled_flag: transform units may select an entry of the PPS chroma QP
+    /// offset lists.
+    pub cu_chroma_qp_offset_enabled: bool,
     pub deblocking_disabled: bool,
     pub beta_offset_div2: i32,
     pub tc_offset_div2: i32,
@@ -237,6 +240,7 @@ impl SliceHeader {
             qp_delta: 0,
             cb_qp_offset: 0,
             cr_qp_offset: 0,
+            cu_chroma_qp_offset_enabled: false,
             deblocking_disabled: pps.deblocking_disabled,
             beta_offset_div2: pps.beta_offset_div2,
             tc_offset_div2: pps.tc_offset_div2,
@@ -400,6 +404,11 @@ fn parse_qp_and_loop_filter(r: &mut BitReader, sh: &mut SliceHeader, pps: &Pps, 
         sh.cb_qp_offset = r.read_se()?;
         sh.cr_qp_offset = r.read_se()?;
         ensure!((-12..=12).contains(&sh.cb_qp_offset) && (-12..=12).contains(&sh.cr_qp_offset), "slice chroma QP offset out of range");
+    }
+    if let Some(list) = &pps.rext.chroma_qp_offset_list {
+        // (7.4.3.3.2: 0 ..= log2_diff_max_min_luma_coding_block_size)
+        ensure!(list.depth <= sps.log2_ctb - sps.log2_min_cb, "diff_cu_chroma_qp_offset_depth out of range");
+        sh.cu_chroma_qp_offset_enabled = r.read_flag()?;
     }
     let override_flag = if pps.deblocking_override_enabled { r.read_flag()? } else { false };
     if override_flag {

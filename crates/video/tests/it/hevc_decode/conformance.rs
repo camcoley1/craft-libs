@@ -84,6 +84,53 @@ fixture_tests!(
     uhd_4k_422_10,
 );
 
+/// Range-extension conformance bitstreams (ITU-T JCT-VC RExt suite, not in the repository): with
+/// `CRAFT_HEVC_REXT_DIR` set to a folder holding them (any layout), every listed 4:2:0 / 4:2:2
+/// stream must be present and decode (single- and multi-threaded) to the MD5 of the suite's own
+/// reconstruction (`*.md5` / `md5sum.txt`, pinned here), and the others (4:4:4, tools this decoder
+/// does not handle) must be refused with `Error::Unsupported`, never decoded wrongly. The four
+/// Sony 4:2:2 streams use CU chroma QP offset lists. Skipped without the variable.
+#[test]
+fn rext_conformance_streams() {
+    use crate::conformance_suite::{files_under, find, md5_hex};
+    let Some(dir) = std::env::var_os("CRAFT_HEVC_REXT_DIR").filter(|d| !d.is_empty()) else {
+        eprintln!("skipped: CRAFT_HEVC_REXT_DIR not set");
+        return;
+    };
+    // (stream name, Some(MD5 of the reconstructed YUV) = decoded exactly, None = refused)
+    let expected: &[(&str, Option<&str>)] = &[
+        ("ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_2", Some("b045776950c2e06d35348bd03268c07f")),
+        ("GENERAL_8b_420_RExt_Sony_1", Some("99eb7a5106988759fd0eaecdb66e2cd2")),
+        ("GENERAL_10b_420_RExt_Sony_1", Some("d19c7e1764971983f0e827277db2f69a")),
+        ("GENERAL_12b_420_RExt_Sony_1", Some("27a2b09b136687f7a391bfdbc50ac964")),
+        ("GENERAL_10b_422_RExt_Sony_1", Some("ea5dfb01c95bffb169cd78e549bd39ab")),
+        ("GENERAL_12b_422_RExt_Sony_1", Some("d4f51ab5405659ad90e788083bcfc18d")),
+        ("IPCM_A_RExt_NEC_2", Some("8d4eb18812338f9f475035b8da27e74a")),
+        ("Main_422_10_A_RExt_Sony_2", Some("66530b83be6647f87efbb2b9ae6e1e28")),
+        ("Main_422_10_B_RExt_Sony_2", Some("fd163bcbdc24792a23781ee7aace74eb")),
+        ("WPP_AND_TILE_10Bit422Test_HIGH_TP_444_10BIT_RExt_Apple_2", None),
+        ("PERSIST_RPARAM_A_RExt_Sony_3", None),
+        ("TSCTX_8bit_RExt_SHARP_1", None),
+        ("IPCM_B_RExt_NEC", None),
+    ];
+    let files = files_under(std::path::Path::new(&dir));
+    let missing: Vec<&str> = expected.iter().filter(|(name, _)| find(&files, name, &["bit", "bin"]).is_none()).map(|(name, _)| *name).collect();
+    assert!(missing.is_empty(), "RExt conformance streams missing from CRAFT_HEVC_REXT_DIR: {missing:?}");
+    for &(name, want) in expected {
+        let Some(path) = find(&files, name, &["bit", "bin"]) else { continue };
+        let Some(md5) = want else {
+            let err = common::decode_file_threads(path, 1).err().map(|(_, e, _)| e);
+            assert!(matches!(err, Some(craft_video::hevc::decode::Error::Unsupported(_))), "{name}: expected an unsupported error, got {err:?}");
+            continue;
+        };
+        for threads in [1, 0] {
+            let pics = common::decode_file_threads(path, threads).unwrap_or_else(|(au, e, _)| panic!("{name}: error at {au}: {e}"));
+            let bytes: Vec<u8> = pics.iter().flat_map(|p| [&p.y, &p.u, &p.v].into_iter().flat_map(|pl| pl.to_le_bytes())).collect();
+            assert_eq!(md5_hex(&bytes), md5, "{name} (threads {threads}): reconstruction differs from the conformance MD5");
+        }
+    }
+}
+
 /// Draft mode: sub-layer non-reference pictures skip deblocking and SAO and are flagged; every
 /// other picture stays bit-exact, single-threaded and frame-threaded.
 #[test]

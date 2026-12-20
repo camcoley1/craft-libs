@@ -78,6 +78,22 @@ impl Enc {
         }
         self.renorm();
     }
+    /// Bypass bin (9.3.4.3.4, encoder side).
+    fn bypass(&mut self, bin: u32) {
+        self.low <<= 1;
+        if bin != 0 {
+            self.low += self.range;
+        }
+        if self.low >= 1024 {
+            self.put(1);
+            self.low -= 1024;
+        } else if self.low < 512 {
+            self.put(0);
+        } else {
+            self.low -= 512;
+            self.outstanding += 1;
+        }
+    }
     /// Terminating bin; a 1 flushes the engine (9.3.5.6) — its last written bit is the stop /
     /// alignment bit.
     fn terminate(&mut self, bin: u32) {
@@ -128,11 +144,17 @@ fn nal(t: u8, rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
-fn ptl(w: &mut BitWriter) {
+/// profile_tier_level(): Main (`rext` false) or Format Range Extensions.
+fn ptl(w: &mut BitWriter, rext: bool) {
     w.write_bits(0, 2); // profile_space
     w.write_bits(0, 1); // tier
-    w.write_bits(1, 5); // Main
-    w.write_bits(0x6000_0000, 32); // compatibility flags 1, 2
+    if rext {
+        w.write_bits(4, 5); // Format Range Extensions
+        w.write_bits(0x0800_0000, 32); // compatibility flag 4
+    } else {
+        w.write_bits(1, 5); // Main
+        w.write_bits(0x6000_0000, 32); // compatibility flags 1, 2
+    }
     w.write_bits(0b1001, 4); // progressive, interlaced, non_packed, frame_only
     w.write_bits(0, 32);
     w.write_bits(0, 11);
@@ -148,7 +170,7 @@ fn vps() -> Vec<u8> {
     w.write_bits(0, 3);
     w.write_bits(1, 1);
     w.write_bits(0xffff, 16);
-    ptl(&mut w);
+    ptl(&mut w, false);
     w.write_bits(1, 1);
     w.write_ue(4);
     w.write_ue(0);
@@ -162,11 +184,16 @@ fn vps() -> Vec<u8> {
 }
 
 pub(crate) fn sps(pcm_loop_filter_disabled: bool) -> Vec<u8> {
+    sps_profile(pcm_loop_filter_disabled, false)
+}
+
+/// [`sps`] with the Main or (`rext`) the Format Range Extensions profile.
+fn sps_profile(pcm_loop_filter_disabled: bool, rext: bool) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_bits(0, 4);
     w.write_bits(0, 3);
     w.write_bits(1, 1);
-    ptl(&mut w);
+    ptl(&mut w, rext);
     w.write_ue(0); // sps id
     w.write_ue(1); // 4:2:0
     w.write_ue(W as u32);
@@ -770,9 +797,10 @@ fn hvcc_rejects_a_valid_picture_slice_without_starting_a_picture() {
     assert_eq!(decoder.stats().pictures, 0);
 }
 
-/// The RBSP of a minimal PPS (no transform skip) with a pps_range_extension() whose only
-/// non-default fields are the SAO offset scales.
-fn pps_rbsp_with_sao_offset_scale(luma: u32, chroma: u32) -> Vec<u8> {
+/// The RBSP of a minimal PPS (no transform skip) with a pps_range_extension(): CU chroma QP
+/// offset lists when `list` is (diff_cu_chroma_qp_offset_depth, chroma_qp_offset_list_len_minus1,
+/// entry) (every entry (entry, -entry)), and the SAO offset scales.
+fn pps_rbsp_rext(list: Option<(u32, u32, i32)>, sao_scale: (u32, u32)) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.write_ue(0); // pps_pic_parameter_set_id
     w.write_ue(0); // pps_seq_parameter_set_id
@@ -804,21 +832,287 @@ fn pps_rbsp_with_sao_offset_scale(luma: u32, chroma: u32) -> Vec<u8> {
     w.write_bits(1, 1); // pps_extension_present
     w.write_bits(0x80, 8); // pps_range_extension_flag only
     w.write_bits(0, 1); // cross_component_prediction
-    w.write_bits(0, 1); // chroma_qp_offset_list
-    w.write_ue(luma); // log2_sao_offset_scale_luma
-    w.write_ue(chroma); // log2_sao_offset_scale_chroma
+    w.write_bit(list.is_some()); // chroma_qp_offset_list_enabled_flag
+    if let Some((depth, len_minus1, entry)) = list {
+        w.write_ue(depth);
+        w.write_ue(len_minus1);
+        for _ in 0..=len_minus1.min(7) {
+            w.write_se(entry);
+            w.write_se(-entry);
+        }
+    }
+    w.write_ue(sao_scale.0); // log2_sao_offset_scale_luma
+    w.write_ue(sao_scale.1); // log2_sao_offset_scale_chroma
     w.rbsp_trailing();
     w.finish()
 }
 
 /// SAO offsets are applied unscaled, so a PPS scaling them (a range-extension tool) must be
-/// refused rather than decoded to wrong samples; a range extension that enables nothing is fine.
+/// refused rather than decoded to wrong samples, also when the SAO scales follow a CU chroma QP
+/// offset list; a range extension that enables nothing else is fine.
 #[test]
 fn a_pps_scaling_sao_offsets_is_unsupported() {
-    let plain = crate::hevc::decode::params::Pps::parse(&pps_rbsp_with_sao_offset_scale(0, 0)).expect("parses");
-    assert!(plain.check_supported().is_ok());
-    for (luma, chroma) in [(1, 0), (0, 2)] {
-        let pps = crate::hevc::decode::params::Pps::parse(&pps_rbsp_with_sao_offset_scale(luma, chroma)).expect("parses");
-        assert!(pps.check_supported().is_err(), "luma {luma}, chroma {chroma}");
+    use crate::hevc::decode::params::Pps;
+    for list in [None, Some((0, 0, 3)), Some((1, 0, -4))] {
+        let plain = Pps::parse(&pps_rbsp_rext(list, (0, 0))).expect("parses");
+        assert!(plain.check_supported().is_ok(), "{list:?}");
+        assert_eq!(plain.rext.chroma_qp_offset_list.is_some(), list.is_some());
+        for sao in [(1, 0), (0, 2)] {
+            let pps = Pps::parse(&pps_rbsp_rext(list, sao)).expect("parses");
+            let err = pps.check_supported().expect_err("SAO offset scaling refused").to_string();
+            assert!(err.contains("SAO offset scaling"), "{list:?} {sao:?}: {err}");
+        }
     }
+}
+
+/// The CU chroma QP offset list is bounded (at most 6 entries of -12..=12, a depth of at most 3)
+/// before it is stored, and parsing then continues in step with the SAO scales after it.
+#[test]
+fn chroma_qp_offset_list_is_bounded() {
+    use crate::hevc::decode::params::Pps;
+    let parse = |depth, len_minus1, entry| Pps::parse(&pps_rbsp_rext(Some((depth, len_minus1, entry)), (0, 0)));
+    let full = parse(3, 5, 12).expect("6 entries, depth 3");
+    let list = full.rext.chroma_qp_offset_list.expect("list");
+    assert_eq!(list.entries.len(), 6);
+    assert!(list.entries.iter().all(|&e| e == (12, -12)));
+    assert!(parse(0, 0, -12).is_ok());
+    assert!(parse(0, 6, 0).is_err(), "7 entries");
+    assert!(parse(0, u32::MAX, 0).is_err(), "huge chroma_qp_offset_list_len_minus1");
+    assert!(parse(0, 0, 13).is_err() && parse(0, 0, -13).is_err(), "entry out of range");
+    assert!(parse(4, 0, 0).is_err() && parse(u32::MAX, 0, 0).is_err(), "depth out of range");
+}
+
+// CU chroma QP offsets (pps_range_extension() chroma_qp_offset_list, 7.3.8.12): intra pictures of
+// 8x8 CUs (four per CTB) whose chroma blocks carry a single DC coefficient, so the chroma QP shows
+// in the samples. A stream signalling the offsets per CU must decode exactly like one giving the
+// same offsets per slice (slice_cb_qp_offset / slice_cr_qp_offset, which, like CuQpOffsetCb / Cr,
+// the deblocking filter ignores), and differently from one without them.
+
+/// One CU: transquant bypass, chroma cbfs (both or none), the cu_chroma_qp_offset_flag it codes
+/// when the syntax is read in it, and the sign of its chroma coefficients.
+struct CqpCu {
+    bypass: bool,
+    cbf_c: bool,
+    flag: bool,
+    sign: u32,
+}
+
+/// One slice: CTBs `start..start + len` (raster), its slice chroma QP offsets and its
+/// cu_chroma_qp_offset_enabled_flag (None: the PPS has no list).
+struct CqpSlice {
+    start: usize,
+    len: usize,
+    slice_c: (i32, i32),
+    cu_enabled: Option<bool>,
+}
+
+/// PPS: transquant bypass and slice chroma QP offsets enabled, PPS chroma offsets (2, -3), and
+/// a one-entry CU chroma QP offset list (depth, entry) when given.
+fn pps_cqp(list: Option<(u32, (i32, i32))>) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.write_ue(0);
+    w.write_ue(0);
+    w.write_bits(0, 1); // dependent slice segments
+    w.write_bits(0, 1);
+    w.write_bits(0, 3);
+    w.write_bits(0, 1); // sign hiding
+    w.write_bits(0, 1); // cabac_init_present
+    w.write_ue(0);
+    w.write_ue(0);
+    w.write_se(0); // init_qp 26
+    w.write_bits(0, 1);
+    w.write_bits(0, 1); // transform skip
+    w.write_bits(0, 1); // cu_qp_delta
+    w.write_se(2); // pps_cb_qp_offset
+    w.write_se(-3); // pps_cr_qp_offset
+    w.write_bits(1, 1); // pps_slice_chroma_qp_offsets_present_flag
+    w.write_bits(0, 1);
+    w.write_bits(0, 1);
+    w.write_bits(1, 1); // transquant bypass
+    w.write_bits(0, 1); // tiles
+    w.write_bits(0, 1); // entropy coding sync
+    w.write_bits(1, 1); // loop filter across slices
+    w.write_bits(0, 1); // deblocking control
+    w.write_bits(0, 1); // scaling list
+    w.write_bits(0, 1); // lists modification
+    w.write_ue(0);
+    w.write_bits(0, 1); // slice header extension
+    w.write_bit(list.is_some()); // pps_extension_present
+    if let Some((depth, (cb, cr))) = list {
+        w.write_bits(0x80, 8); // pps_range_extension_flag only
+        w.write_bits(0, 1); // cross_component_prediction
+        w.write_bits(1, 1); // chroma_qp_offset_list_enabled_flag
+        w.write_ue(depth);
+        w.write_ue(0); // chroma_qp_offset_list_len_minus1
+        w.write_se(cb);
+        w.write_se(cr);
+        w.write_ue(0);
+        w.write_ue(0);
+    }
+    w.rbsp_trailing();
+    nal(34, &w.finish())
+}
+
+/// An IDR picture of `slices` whose CUs are given by `cu(ctb, index in the CTB)`; chroma
+/// quantization groups are CTBs (`depth` 0) or CUs (1). Returns the whole stream.
+fn cqp_stream(list: Option<(u32, (i32, i32))>, slices: &[CqpSlice], cu: &dyn Fn(usize, usize) -> CqpCu) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(vps());
+    // (a PPS range extension belongs to a range-extensions profile; ffmpeg reads it only there)
+    out.extend(sps_profile(false, true));
+    out.extend(pps_cqp(list));
+    let depth = list.map_or(0, |(d, _)| d);
+    for sl in slices {
+        let mut e = Enc::new(BitWriter::new(), 26, 0);
+        for rs in sl.start..sl.start + sl.len {
+            let (rx, ry) = (rs % WC, rs / WC);
+            // ctxInc: left / above CTB in the slice, whose CUs are deeper
+            let inc = (rx > 0 && rs > sl.start) as usize + (ry > 0 && rs >= sl.start + WC) as usize;
+            e.decision(SPLIT_CU + inc, 1);
+            let mut coded = false; // IsCuChromaQpOffsetCoded
+            for k in 0..4 {
+                if depth >= 1 {
+                    coded = false;
+                }
+                let c = cu(rs, k);
+                e.decision(CU_TRANSQUANT_BYPASS, c.bypass as u32);
+                e.decision(PART_MODE, 1); // 2Nx2N
+                e.terminate(0); // pcm_flag
+                e.decision(PREV_INTRA_LUMA, 1);
+                e.bypass(0); // mpm_idx 0
+                e.decision(INTRA_CHROMA, 0); // DM
+                e.decision(CBF_CHROMA, c.cbf_c as u32); // cb
+                e.decision(CBF_CHROMA, c.cbf_c as u32); // cr
+                e.decision(CBF_LUMA + 1, 0);
+                if !c.cbf_c {
+                    continue;
+                }
+                if sl.cu_enabled == Some(true) && !c.bypass && !coded {
+                    e.decision(CU_CHROMA_QP_OFFSET_FLAG, c.flag as u32);
+                    coded = true;
+                }
+                // cb and cr: one coefficient of level 1 at DC
+                for _ in 0..2 {
+                    e.decision(LAST_X_PREFIX + 15, 0);
+                    e.decision(LAST_Y_PREFIX + 15, 0);
+                    e.decision(GT1 + 16 + 1, 0);
+                    e.bypass(c.sign);
+                }
+            }
+            e.terminate((rs + 1 == sl.start + sl.len) as u32);
+        }
+        e.w.align_zero();
+        let data = e.w.finish();
+        let mut w = BitWriter::new();
+        w.write_bit(sl.start == 0);
+        w.write_bit(false); // no_output_of_prior_pics_flag
+        w.write_ue(0);
+        if sl.start != 0 {
+            w.write_bits(sl.start as u32, 5);
+        }
+        w.write_ue(2); // I
+        w.write_se(0); // slice_qp_delta
+        w.write_se(sl.slice_c.0);
+        w.write_se(sl.slice_c.1);
+        if let Some(enabled) = sl.cu_enabled {
+            w.write_bit(enabled);
+        }
+        w.write_bit(true); // slice_loop_filter_across_slices_enabled_flag
+        w.write_bit(true);
+        w.align_zero();
+        let mut rbsp = w.finish();
+        rbsp.extend_from_slice(&data);
+        out.extend(nal(19, &rbsp));
+    }
+    out
+}
+
+/// Decode on one and on several threads (the same pictures) and against ffmpeg.
+fn decode_cqp(name: &str, stream: &[u8]) -> Vec<crate::hevc::decode::Picture> {
+    if let Ok(d) = std::env::var("HEVC_SYNTH_DUMP") {
+        std::fs::write(format!("{d}/{name}.hevc"), stream).unwrap();
+    }
+    let pics = decode_all(stream, 1);
+    assert_eq!(pics.len(), 1, "{name}");
+    let (more, _) = decode_all_cfg(stream, 4, Some(true));
+    assert!(more.len() == 1 && more[0].u == pics[0].u && more[0].v == pics[0].v && more[0].y == pics[0].y, "{name}: threads");
+    check_ffmpeg(name, stream, &pics);
+    pics
+}
+
+fn same_picture(a: &[crate::hevc::decode::Picture], b: &[crate::hevc::decode::Picture]) -> bool {
+    a[0].y == b[0].y && a[0].u == b[0].u && a[0].v == b[0].v
+}
+
+/// Chroma quantization groups of a whole CTB (four CUs) in one-CTB slices: the offset syntax is
+/// read once per group, in its first CU with chroma residual that is not transquant-bypassed, and
+/// holds for the rest of the group; slices may switch the offsets off (cu_chroma_qp_offset_enabled_flag
+/// 0, no syntax read) or code cu_chroma_qp_offset_flag 0 (no offset).
+#[test]
+fn cu_chroma_qp_offsets_hold_for_the_quantization_group() {
+    let entry = (12, -7);
+    // per CTB: offsets off in the slice / flag 0 / flag 1; slice offsets of their own
+    let mode = |r: usize| r % 3;
+    let own = |r: usize| if r % 4 == 1 { (-4, 3) } else { (0, 0) };
+    // CU 0 has no chroma residual; one of CUs 1 and 2 is transquant-bypassed, so the group's
+    // syntax sits in CU 1 or CU 2
+    let cu = |r: usize, k: usize| CqpCu { bypass: k == 1 + r % 2, cbf_c: k != 0, flag: mode(r) == 2, sign: ((r + k) % 2) as u32 };
+    let slices = |list: bool, add_cu: bool| -> Vec<CqpSlice> {
+        (0..WC * HC)
+            .map(|r| {
+                let (o, c) = (own(r), if add_cu && mode(r) == 2 { entry } else { (0, 0) });
+                CqpSlice { start: r, len: 1, slice_c: (o.0 + c.0, o.1 + c.1), cu_enabled: list.then_some(mode(r) != 0) }
+            })
+            .collect()
+    };
+    let per_cu = decode_cqp("cqp_groups", &cqp_stream(Some((0, entry)), &slices(true, false), &cu));
+    let per_slice = decode_cqp("cqp_groups_slice", &cqp_stream(None, &slices(false, true), &cu));
+    let none = decode_cqp("cqp_groups_none", &cqp_stream(None, &slices(false, false), &cu));
+    assert!(same_picture(&per_cu, &per_slice), "CU chroma QP offsets differ from the same offsets per slice");
+    assert!(!same_picture(&per_cu, &none), "the offsets change the picture");
+}
+
+/// Quantization groups of one CU in a single slice: each group reads the syntax again, except in
+/// CUs without chroma residual or transquant-bypassed.
+#[test]
+fn cu_chroma_qp_offsets_are_read_again_in_each_quantization_group() {
+    let entry = (7, 9);
+    let cu = |r: usize, k: usize| CqpCu {
+        bypass: k == 3 && r.is_multiple_of(2),
+        cbf_c: !(k == 0 && r.is_multiple_of(3)),
+        flag: true,
+        sign: ((r * 3 + k) % 2) as u32,
+    };
+    let one = |slice_c, cu_enabled| [CqpSlice { start: 0, len: WC * HC, slice_c, cu_enabled }];
+    let per_cu = decode_cqp("cqp_cu_groups", &cqp_stream(Some((1, entry)), &one((0, 0), Some(true)), &cu));
+    let per_slice = decode_cqp("cqp_cu_groups_slice", &cqp_stream(None, &one(entry, None), &cu));
+    let none = decode_cqp("cqp_cu_groups_none", &cqp_stream(None, &one((0, 0), None), &cu));
+    assert!(same_picture(&per_cu, &per_slice), "CU chroma QP offsets differ from the same offsets per slice");
+    assert!(!same_picture(&per_cu, &none), "the offsets change the picture");
+}
+
+/// cu_chroma_qp_offset_idx (lists of several entries) has no reference stream to check it against:
+/// such a PPS is refused, naming the tool, instead of risking wrong pictures.
+#[test]
+fn chroma_qp_offset_lists_of_several_entries_are_unsupported() {
+    use crate::hevc::decode::params::Pps;
+    let pps = Pps::parse(&pps_rbsp_rext(Some((0, 1, 2)), (0, 0))).expect("parses");
+    let err = pps.check_supported().expect_err("refused").to_string();
+    assert!(err.contains("more than one entry"), "{err}");
+}
+
+/// diff_cu_chroma_qp_offset_depth may not make chroma quantization groups smaller than the
+/// minimum coding block (here 16x16 CTBs, 8x8 minimum: depth 1 at most).
+#[test]
+fn chroma_qp_offset_depth_is_checked_against_the_sps() {
+    let cu = |_: usize, _: usize| CqpCu { bypass: false, cbf_c: true, flag: true, sign: 0 };
+    let slices = [CqpSlice { start: 0, len: WC * HC, slice_c: (0, 0), cu_enabled: Some(true) }];
+    let stream = cqp_stream(Some((2, (1, 1))), &slices, &cu);
+    let mut dec = Decoder::with_threads(1);
+    let err = match dec.decode(&stream, 0) {
+        Err(e) => Some(e),
+        Ok(_) => dec.take_error(),
+    };
+    let err = err.expect("refused").to_string();
+    assert!(err.contains("diff_cu_chroma_qp_offset_depth"), "{err}");
 }

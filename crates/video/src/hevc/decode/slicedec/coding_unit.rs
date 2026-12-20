@@ -26,6 +26,10 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
             self.is_cu_qp_delta_coded = false;
             self.cu_qp_delta = 0;
         }
+        // chroma quantization group start (7.3.8.4); CuQpOffsetCb / Cr keep their values
+        if self.sh.cu_chroma_qp_offset_enabled && log2 >= self.log2_min_cu_chroma_qp_offset {
+            self.is_cu_chroma_qp_offset_coded = false;
+        }
         if split {
             let half = size >> 1;
             let (x1, y1) = (x0 + half, y0 + half);
@@ -80,8 +84,9 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
         let off = 6 * (self.pic.bd_y as i32 - 8);
         self.qp_y = ((self.qp_y_pred + self.cu_qp_delta + 52 + 2 * off) % (52 + off)) - off;
         let offc = 6 * (self.pic.bd_c as i32 - 8);
-        let qpi_cb = (self.qp_y + self.pps.cb_qp_offset + self.sh.cb_qp_offset).clamp(-offc, 57);
-        let qpi_cr = (self.qp_y + self.pps.cr_qp_offset + self.sh.cr_qp_offset).clamp(-offc, 57);
+        let [cu_cb, cu_cr] = self.cu_qp_offset_c;
+        let qpi_cb = (self.qp_y + self.pps.cb_qp_offset + self.sh.cb_qp_offset + cu_cb).clamp(-offc, 57);
+        let qpi_cr = (self.qp_y + self.pps.cr_qp_offset + self.sh.cr_qp_offset + cu_cr).clamp(-offc, 57);
         let is420 = self.pic.chroma == ChromaFormat::C420;
         self.qp_cb = qpc(qpi_cb, is420) + offc;
         self.qp_cr = qpc(qpi_cr, is420) + offc;

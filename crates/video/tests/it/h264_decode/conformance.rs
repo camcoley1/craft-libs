@@ -281,3 +281,64 @@ fn concurrent_fixture_publication_is_safe() {
     std::fs::remove_file(paths.0).unwrap();
     std::fs::remove_file(paths.1).unwrap();
 }
+
+/// JVT professional / FRExt conformance bitstreams (High 10 Intra, High 4:2:2 and High 4:2:2 Intra;
+/// ITU-T, not in the repository): with `CRAFT_H264_JVT_DIR` set to a folder holding them (any
+/// layout), every listed stream must be present; the progressive ones decode (single- and
+/// multi-threaded) to their pinned reconstruction MD5, and the interlaced ones are refused with
+/// `Error::Unsupported`. Skipped without the variable.
+///
+/// Oracle: the JVT suites ship no reconstruction checksums. Six streams (Hi422FR10-15) ship the
+/// reconstructed YUV itself, and their MD5s are of that file; the others are the MD5s of ffmpeg 8.1
+/// `-f rawvideo` output, which also reproduces the six shipped reconstructions bit for bit.
+#[test]
+fn jvt_conformance_streams() {
+    use crate::conformance_suite::{files_under, find, md5_hex};
+    let Some(dir) = std::env::var_os("CRAFT_H264_JVT_DIR").filter(|d| !d.is_empty()) else {
+        eprintln!("skipped: CRAFT_H264_JVT_DIR not set");
+        return;
+    };
+    // (stream name, Some(MD5 of the reconstructed YUV) = decoded exactly, None = refused)
+    let expected: &[(&str, Option<&str>)] = &[
+        ("PPH10I1_Panasonic_A", Some("074c5b47578cb72bef0db3930f00303f")),
+        ("PPH10I2_Panasonic_A", Some("8e82308fe0f3b9a8fdacf8af038ca135")),
+        ("PPH10I3_Panasonic_A", Some("9fc6af89080ffbf9a5cd181696dbbdd2")),
+        ("PPH10I4_Panasonic_A", None),
+        ("Hi422FR1_SONY_A", Some("e9828a1e3fdc1e3c1760e736ced80211")),
+        ("Hi422FR2_SONY_A", Some("8da5d0e6233dfe33b251d32b68a775de")),
+        ("Hi422FR3_SONY_A", Some("58516c013ae18d56abac50e80b9c7d39")),
+        ("Hi422FR4_SONY_A", Some("7faa9c7c38da168dff60eaf9528c9544")),
+        ("Hi422FR6_SONY_A", Some("9681ee446d3f9247553ad2b7ed34f562")),
+        ("Hi422FR7_SONY_A", Some("6c044824f67d9b06b26fa1e2bb9c7946")),
+        ("Hi422FR8_SONY_A", Some("facb28dec0ad67a1786a8e5d6735c77f")),
+        ("Hi422FR9_SONY_A", Some("80039bfe8c1d434d27743a3538bfb209")),
+        ("Hi422FR10_SONY_B", Some("b32b7847f791ce22bad747cff08ce398")),
+        ("Hi422FR11_SONY_B", Some("f50fb1a31adf9985b864b959d890922b")),
+        ("Hi422FR12_SONY_B", Some("513afd34c94411f91dfecf2dd1880323")),
+        ("Hi422FR13_SONY_B", Some("412bad3d2624a83428571d1c7a6d6f92")),
+        ("Hi422FR14_SONY_B", Some("43913b65400b8af68f65aa2520666030")),
+        ("Hi422FR15_SONY_B", Some("234509d38715eeed66b55fa8f03074f8")),
+        ("Hi422FREXT16_SONY_A", None),
+        ("PPH422I1_Panasonic_A", Some("1ac8535dd650c138d590951f7914b27d")),
+        ("PPH422I2_Panasonic_A", Some("fd1d90779487e37e117e6b1470de0883")),
+        ("PPH422I3_Panasonic_A", Some("19006fed447cd2017e028beb91ebf0e2")),
+        ("PPH422I4_Panasonic_A", None),
+    ];
+    let files = files_under(std::path::Path::new(&dir));
+    let exts = ["264", "jsv"];
+    let missing: Vec<&str> = expected.iter().filter(|(name, _)| find(&files, name, &exts).is_none()).map(|(name, _)| *name).collect();
+    assert!(missing.is_empty(), "JVT conformance streams missing from CRAFT_H264_JVT_DIR: {missing:?}");
+    for &(name, want) in expected {
+        let Some(path) = find(&files, name, &exts) else { continue };
+        let Some(md5) = want else {
+            let err = common::decode_file_pictures(path, 1).err().map(|(_, e, _)| e);
+            assert!(matches!(err, Some(craft_video::h264::decode::Error::Unsupported(_))), "{name}: expected an unsupported error, got {err:?}");
+            continue;
+        };
+        for threads in [1, 0] {
+            let pics = common::decode_file_pictures(path, threads).unwrap_or_else(|(au, e, _)| panic!("{name}: error at {au}: {e}"));
+            let bytes: Vec<u8> = pics.iter().flat_map(|p| [&p.y, &p.u, &p.v].into_iter().flat_map(|pl| pl.to_le_bytes())).collect();
+            assert_eq!(md5_hex(&bytes), md5, "{name} (threads {threads}): reconstruction MD5");
+        }
+    }
+}

@@ -32,7 +32,8 @@ and fixture generators.
 | Multithreading inside a picture: WPP rows and tiles on several threads (entry points), in-loop filters next to the parsing thread for other pictures | done (4+ threads) |
 | Draft mode (non-reference pictures skip deblocking / SAO; reduced-resolution playback only) | done |
 | 4:2:2 (Main 4:2:2 10 / RExt profile): chroma geometry, Table 8-3 intra mode mapping, stacked chroma transform blocks with their second cbf flags, chroma QP = Min(qPi, 51), chroma motion vectors, deblocking / SAO geometry; 8–12-bit | implemented; bit-exact on the 8- and 10-bit libx265 fixtures and a Fujifilm X-S20 clip; 12-bit not yet validated |
-| 4:4:4 / monochrome, range-extension coding tools (RDPCM, cross-component prediction, extended precision, persistent Rice adaptation, bypass alignment, chroma QP offset lists) | not yet (`Error::Unsupported`) |
+| CU chroma QP offset lists (PPS range extension: cu_chroma_qp_offset_flag / idx, CuQpOffsetCb / Cr per chroma quantization group) | implemented; bit-exact on the JCT-VC RExt Sony 4:2:2 streams (`rext_conformance_streams`) and synthetic streams against ffmpeg |
+| 4:4:4 / monochrome, other range-extension coding tools (RDPCM, transform skip extensions, cross-component prediction, extended precision, persistent Rice adaptation, bypass alignment, SAO offset scaling) | not yet (`Error::Unsupported`, naming the tool) |
 | SCC, multilayer (SHVC / MV-HEVC), 3D extensions | not supported (layers > 0 are ignored) |
 
 ## API
@@ -155,7 +156,9 @@ with ffmpeg; tests print a message and skip when ffmpeg is absent).
   core, and 2 and 3 threads splitting pictures, and compared sample-exactly with `ffmpeg -f rawvideo -pix_fmt yuv420p / yuv420p10le /
   yuv422p / yuv422p10le`; on mismatch
   the first differing frame, plane, sample, CTB and 8x8 block are reported. Output pts/POC order is
-  checked too, and that no picture is flagged draft without draft mode. `compare_detects_mismatch`
+  checked too, and that no picture is flagged draft without draft mode. `rext_conformance_streams`
+  (with `CRAFT_HEVC_REXT_DIR` naming a folder of the JCT-VC RExt suite) checks 9 streams against
+  the suite's reconstruction MD5s and that 4 more are refused. `compare_detects_mismatch`
   guards the harness itself. Draft mode (`draft_mode_changes_only_flagged_non_reference_pictures`):
   on B-pyramid / weighted fixtures, single- and frame-threaded, every unflagged picture is
   bit-exact and only flagged pictures differ.
@@ -254,9 +257,10 @@ context-coded bins are branch-free. Single-threaded 4K now splits into CABAC res
 ## Known gaps
 
 - 4:4:4 and monochrome streams, and the range extension coding tools (implicit / explicit RDPCM,
-  cross-component prediction, extended precision, persistent Rice adaptation, bypass alignment,
-  chroma QP offset lists, SAO offset scaling) are rejected with `Error::Unsupported`. 4:2:2
-  streams that use none of those tools (what cameras and libx265 write) decode.
+  transform skip rotation / context / above 4x4, cross-component prediction, extended precision,
+  persistent Rice adaptation, bypass alignment, SAO offset scaling) are rejected with
+  `Error::Unsupported`. 4:2:2 streams that use none of those tools (what cameras and libx265
+  write) decode, also with CU chroma QP offset lists.
 - 12-bit 4:2:2 is implemented but no fixture or ffmpeg comparison covers `yuv422p12le` yet.
 - Pictures with both tiles and WPP are not split over threads (decoded serially, with the
   filters inline on the job thread); without WPP or tiles the parsing of a picture stays serial

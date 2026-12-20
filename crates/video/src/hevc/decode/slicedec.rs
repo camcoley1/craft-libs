@@ -12,9 +12,9 @@ use crate::hevc::decode::params::{Layout, Pps, Sps};
 use crate::hevc::decode::picture::{FrameRef, RefPic, Sample};
 use crate::hevc::decode::slice::{SliceHeader, SliceType};
 use crate::hevc::decode::spec_tables::{
-    ABS_MVD_GT0, ABS_MVD_GT1, CBF_CHROMA, CBF_LUMA, CODED_SUB_BLOCK, CU_QP_DELTA_ABS, CU_SKIP, CU_TRANSQUANT_BYPASS, GT1, GT2, INTER_PRED_IDC,
-    INTRA_CHROMA, LAST_X_PREFIX, LAST_Y_PREFIX, MERGE_FLAG, MERGE_IDX, MVP_FLAG, PART_MODE, PRED_MODE, PREV_INTRA_LUMA, REF_IDX, RQT_ROOT_CBF,
-    SAO_MERGE, SAO_TYPE, SIG_COEFF, SPLIT_CU, SPLIT_TRANSFORM, TRANSFORM_SKIP,
+    ABS_MVD_GT0, ABS_MVD_GT1, CBF_CHROMA, CBF_LUMA, CODED_SUB_BLOCK, CU_CHROMA_QP_OFFSET_FLAG, CU_QP_DELTA_ABS, CU_SKIP, CU_TRANSQUANT_BYPASS, GT1,
+    GT2, INTER_PRED_IDC, INTRA_CHROMA, LAST_X_PREFIX, LAST_Y_PREFIX, MERGE_FLAG, MERGE_IDX, MVP_FLAG, PART_MODE, PRED_MODE, PREV_INTRA_LUMA, REF_IDX,
+    RQT_ROOT_CBF, SAO_MERGE, SAO_TYPE, SIG_COEFF, SPLIT_CU, SPLIT_TRANSFORM, TRANSFORM_SKIP,
 };
 use crate::hevc::decode::tables::{INTRA_CHROMA_MODE_422, LEVEL_SCALE, SCAN_4, SIG_CTX, qpc, scan_order, scan_pos};
 use crate::hevc::decode::transform;
@@ -594,6 +594,11 @@ pub struct SliceDecoder<'a, S> {
     pub log2_min_cu_qp_delta: u32,
     pub qp_cb: i32,
     pub qp_cr: i32,
+    /// CuQpOffsetCb, CuQpOffsetCr (7.4.9.14).
+    pub cu_qp_offset_c: [i32; 2],
+    pub is_cu_chroma_qp_offset_coded: bool,
+    /// Log2MinCuChromaQpOffsetSize.
+    pub log2_min_cu_chroma_qp_offset: u32,
     // current CU
     pub cu_transquant_bypass: bool,
     pub cu_intra: bool,
@@ -711,6 +716,8 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
         };
         let no_backward_pred = job.refs.iter().flatten().all(|r| r.poc <= pic.poc);
         let log2_min_cu_qp_delta = sps.log2_ctb - pps.diff_cu_qp_delta_depth;
+        // (the depth is checked against the SPS with the slice header)
+        let log2_min_cu_chroma_qp_offset = sps.log2_ctb.saturating_sub(pps.rext.chroma_qp_offset_list.as_ref().map_or(0, |l| l.depth));
         let c = match resume {
             Some(s) => Cabac::resume(&job.rbsp, s),
             None => Cabac::new(&job.rbsp, pos, slice_qp, init_type)?,
@@ -734,6 +741,9 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
             log2_min_cu_qp_delta,
             qp_cb: 0,
             qp_cr: 0,
+            cu_qp_offset_c: [0, 0],
+            is_cu_chroma_qp_offset_coded: false,
+            log2_min_cu_chroma_qp_offset,
             cu_transquant_bypass: false,
             cu_intra: false,
             intra_chroma_mode: 0,

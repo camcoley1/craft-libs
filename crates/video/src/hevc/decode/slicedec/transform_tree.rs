@@ -1,7 +1,7 @@
 use super::{
-    CBF_CHROMA, CBF_LUMA, CODED_SUB_BLOCK, CU_QP_DELTA_ABS, ChromaFormat, E_TU_H, E_TU_V, F_CBF, F_INTRA, GT1, GT2, LAST_X_PREFIX, LAST_Y_PREFIX,
-    LEVEL_SCALE, PartMode, Result, SCAN_4, SIG_COEFF, SIG_CTX, SPLIT_TRANSFORM, Sample, SliceDecoder, TRANSFORM_SKIP, ensure, for_runs, intra,
-    scan_order, scan_pos, transform,
+    CBF_CHROMA, CBF_LUMA, CODED_SUB_BLOCK, CU_CHROMA_QP_OFFSET_FLAG, CU_QP_DELTA_ABS, ChromaFormat, E_TU_H, E_TU_V, F_CBF, F_INTRA, GT1, GT2,
+    LAST_X_PREFIX, LAST_Y_PREFIX, LEVEL_SCALE, PartMode, Result, SCAN_4, SIG_COEFF, SIG_CTX, SPLIT_TRANSFORM, Sample, SliceDecoder, TRANSFORM_SKIP,
+    ensure, for_runs, intra, invalid, scan_order, scan_pos, transform,
 };
 
 /// Significant scan positions of one sub-block, in decoding (descending) order.
@@ -158,6 +158,9 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
             self.cu_qp_delta = v;
             self.update_qp();
         }
+        if self.sh.cu_chroma_qp_offset_enabled && cbf_chroma && !self.cu_transquant_bypass && !self.is_cu_chroma_qp_offset_coded {
+            self.cu_chroma_qp_offset()?;
+        }
         // luma
         if self.cu_intra {
             let mode = self.pic.blk_at(x0, y0).ipm as u32;
@@ -192,6 +195,21 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// cu_chroma_qp_offset_flag (7.3.8.12): CuQpOffsetCb / Cr for the rest of the chroma
+    /// quantization group (7.4.9.14), and the chroma QPs refreshed with them (also when no
+    /// cu_qp_delta was coded in this transform unit). Lists of more than one entry, which would
+    /// add cu_chroma_qp_offset_idx, are refused with the PPS.
+    fn cu_chroma_qp_offset(&mut self) -> Result<()> {
+        let pps = self.pps;
+        let Some(&[(cb, cr)]) = pps.rext.chroma_qp_offset_list.as_ref().map(|l| l.entries.as_slice()) else {
+            return invalid("cu_chroma_qp_offset_flag without a one-entry PPS list");
+        };
+        self.cu_qp_offset_c = if self.dd(CU_CHROMA_QP_OFFSET_FLAG) == 1 { [cb, cr] } else { [0, 0] };
+        self.is_cu_chroma_qp_offset_coded = true;
+        self.update_qp();
         Ok(())
     }
 

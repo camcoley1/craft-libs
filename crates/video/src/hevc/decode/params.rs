@@ -481,6 +481,9 @@ pub struct Sps {
     pub vui: Option<Vui>,
     /// Range extension flags that change decoding (any set -> unsupported for now).
     pub range_extension: bool,
+    /// The nine sps_range_extension() flags in syntax order, the first in bit 8 (0 without the
+    /// extension).
+    pub range_extension_flags: u16,
     pub extension_flags: u8,
 }
 
@@ -570,16 +573,16 @@ impl Sps {
         let temporal_mvp = r.read_flag()?;
         let strong_intra_smoothing = r.read_flag()?;
         let vui = if r.read_flag()? { Some(parse_vui(&mut r, max_sub_layers_minus1)?) } else { None };
-        let mut range_extension = false;
+        let mut range_extension_flags = 0;
         let mut extension_flags = 0;
         if r.read_flag()? {
             extension_flags = r.read_bits(8)? as u8;
             if extension_flags & 0x80 != 0 {
                 // sps_range_extension(): any enabled tool is outside Main / Main 10
-                let bits = r.read_bits(9)?;
-                range_extension = bits != 0;
+                range_extension_flags = r.read_bits(9)? as u16;
             }
         }
+        let range_extension = range_extension_flags != 0;
         Ok(Sps {
             vps_id,
             max_sub_layers_minus1,
@@ -619,6 +622,7 @@ impl Sps {
             strong_intra_smoothing,
             vui,
             range_extension,
+            range_extension_flags,
             extension_flags,
         })
     }
@@ -672,7 +676,19 @@ impl Sps {
             return unsupported(format!("bit depth {}/{}", self.bit_depth_luma, self.bit_depth_chroma));
         }
         if self.range_extension {
-            return unsupported("SPS range extension tools");
+            const TOOLS: [&str; 9] = [
+                "transform_skip_rotation_enabled_flag",
+                "transform_skip_context_enabled_flag",
+                "implicit_rdpcm_enabled_flag",
+                "explicit_rdpcm_enabled_flag",
+                "extended_precision_processing_flag",
+                "intra_smoothing_disabled_flag",
+                "high_precision_offsets_enabled_flag",
+                "persistent_rice_adaptation_enabled_flag",
+                "cabac_bypass_alignment_enabled_flag",
+            ];
+            let tool = TOOLS.iter().enumerate().find(|(i, _)| self.range_extension_flags & (0x100 >> i) != 0).map_or("", |(_, t)| t);
+            return unsupported(format!("SPS range extension tool: {tool}"));
         }
         if self.extension_flags & 0x7f != 0 {
             return unsupported("SPS multilayer / 3D / SCC extensions");
@@ -723,8 +739,77 @@ pub struct Pps {
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level: u32,
     pub slice_header_extension_present: bool,
+    /// A range-extension tool this decoder does not handle is enabled (see [`Pps::check_supported`]).
     pub range_extension: bool,
+    /// pps_range_extension() (defaults without the extension).
+    pub rext: PpsRangeExtension,
     pub extension_flags: u8,
+}
+
+/// pps_range_extension() (7.3.2.3.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PpsRangeExtension {
+    pub log2_max_transform_skip_block_size_minus2: u32,
+    pub cross_component_prediction: bool,
+    /// CU chroma QP offsets (None: chroma_qp_offset_list_enabled_flag is 0).
+    pub chroma_qp_offset_list: Option<ChromaQpOffsetList>,
+    pub log2_sao_offset_scale_luma: u32,
+    pub log2_sao_offset_scale_chroma: u32,
+}
+
+/// CU chroma QP offset lists of a PPS (7.3.2.3.2, 7.4.3.3.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChromaQpOffsetList {
+    /// diff_cu_chroma_qp_offset_depth: chroma quantization groups are CtbSizeY >> depth wide.
+    pub depth: u32,
+    /// (cb_qp_offset_list[i], cr_qp_offset_list[i]): 1 to 6 entries of -12..=12.
+    pub entries: Vec<(i32, i32)>,
+}
+
+impl PpsRangeExtension {
+    fn parse(r: &mut BitReader, transform_skip: bool) -> Result<Self> {
+        let mut rext = PpsRangeExtension::default();
+        if transform_skip {
+            rext.log2_max_transform_skip_block_size_minus2 = r.read_ue()?;
+        }
+        rext.cross_component_prediction = r.read_flag()?;
+        if r.read_flag()? {
+            // bounded before any depth arithmetic or allocation (the depth again against the SPS
+            // with the slice header)
+            let depth = r.read_ue()?;
+            ensure!(depth <= 3, "diff_cu_chroma_qp_offset_depth out of range");
+            let len_minus1 = r.read_ue()?;
+            ensure!(len_minus1 <= 5, "chroma_qp_offset_list_len_minus1 out of range");
+            let mut entries = Vec::with_capacity(len_minus1 as usize + 1);
+            for _ in 0..=len_minus1 {
+                let (cb, cr) = (r.read_se()?, r.read_se()?);
+                ensure!((-12..=12).contains(&cb) && (-12..=12).contains(&cr), "chroma QP offset list entry out of range");
+                entries.push((cb, cr));
+            }
+            rext.chroma_qp_offset_list = Some(ChromaQpOffsetList { depth, entries });
+        }
+        rext.log2_sao_offset_scale_luma = r.read_ue()?;
+        rext.log2_sao_offset_scale_chroma = r.read_ue()?;
+        Ok(rext)
+    }
+
+    /// The first enabled tool this decoder does not handle (one-entry CU chroma QP offset lists are
+    /// handled).
+    pub fn unsupported_tool(&self) -> Option<&'static str> {
+        if self.log2_max_transform_skip_block_size_minus2 != 0 {
+            Some("transform skip above 4x4 (log2_max_transform_skip_block_size_minus2)")
+        } else if self.cross_component_prediction {
+            Some("cross-component prediction")
+        } else if self.log2_sao_offset_scale_luma != 0 || self.log2_sao_offset_scale_chroma != 0 {
+            Some("SAO offset scaling (log2_sao_offset_scale_luma / chroma)")
+        } else if self.chroma_qp_offset_list.as_ref().is_some_and(|l| l.entries.len() > 1) {
+            // cu_chroma_qp_offset_idx has no reference stream to verify it against (the RExt suite
+            // uses one-entry lists only)
+            Some("CU chroma QP offset lists of more than one entry")
+        } else {
+            None
+        }
+    }
 }
 
 impl Pps {
@@ -796,28 +881,15 @@ impl Pps {
         let log2_parallel_merge_level = r.read_ue_plus(2)?;
         ensure!(log2_parallel_merge_level <= 6, "log2_parallel_merge_level out of range");
         let slice_header_extension_present = r.read_flag()?;
-        let mut range_extension = false;
+        let mut rext = PpsRangeExtension::default();
         let mut extension_flags = 0;
         if r.read_flag()? {
             extension_flags = r.read_bits(8)? as u8;
             if extension_flags & 0x80 != 0 {
-                // pps_range_extension(): treated as unsupported when it enables anything
-                let mut any = false;
-                if transform_skip {
-                    any |= r.read_ue()? != 0;
-                }
-                any |= r.read_flag()?; // cross_component_prediction
-                let chroma_qp_offset_list = r.read_flag()?;
-                any |= chroma_qp_offset_list;
-                if !chroma_qp_offset_list {
-                    // (with the list enabled the PPS is unsupported already and the list sits
-                    // before these fields)
-                    any |= r.read_ue()? != 0; // log2_sao_offset_scale_luma
-                    any |= r.read_ue()? != 0; // log2_sao_offset_scale_chroma
-                }
-                range_extension = any;
+                rext = PpsRangeExtension::parse(&mut r, transform_skip)?;
             }
         }
+        let range_extension = rext.unsupported_tool().is_some();
         Ok(Pps {
             id,
             sps_id,
@@ -858,13 +930,14 @@ impl Pps {
             log2_parallel_merge_level,
             slice_header_extension_present,
             range_extension,
+            rext,
             extension_flags,
         })
     }
 
     pub fn check_supported(&self) -> Result<()> {
-        if self.range_extension {
-            return unsupported("PPS range extension tools");
+        if let Some(tool) = self.rext.unsupported_tool() {
+            return unsupported(format!("PPS range extension tool: {tool}"));
         }
         if self.extension_flags & 0x7f != 0 {
             return unsupported("PPS multilayer / 3D / SCC extensions");
